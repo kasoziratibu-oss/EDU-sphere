@@ -2,6 +2,8 @@ from pathlib import Path
 import os
 import sys
 from dotenv import load_dotenv
+import streamlit as st
+from streamlit.errors import StreamlitSecretNotFoundError
 
 if getattr(sys, "frozen", False):
     ROOT_DIR = Path(
@@ -18,7 +20,19 @@ load_dotenv(ROOT_DIR / ".env")
 
 APP_NAME = os.getenv("APP_NAME", "EduSphere School Management")
 CURRENCY = os.getenv("CURRENCY", "UGX")
-DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{(ROOT_DIR / 'school.db').as_posix()}")
+
+
+def _load_database_url(fallback: str) -> str:
+    database_url = os.getenv("DATABASE_URL")
+    if database_url:
+        return database_url
+    try:
+        return st.secrets["DATABASE_URL"]
+    except (KeyError, StreamlitSecretNotFoundError):
+        return fallback
+
+
+DATABASE_URL = _load_database_url(f"sqlite:///{(ROOT_DIR / 'school.db').as_posix()}")
 SESSION_TIMEOUT_MINUTES = int(os.getenv("SESSION_TIMEOUT_MINUTES", "60"))
 UPLOAD_DIR = ROOT_DIR / "uploads"
 BACKUP_DIR = ROOT_DIR / "backups"

@@ -116,10 +116,27 @@ The Super Administrator can create subscription plans, assign subscriptions to s
 
 - Default database: `school.db` in the project root.
 - ORM: SQLAlchemy 2.x.
+- `DATABASE_URL` can be supplied as an environment variable or, on Streamlit, as an app secret. The environment variable takes precedence.
 - Initial table creation, including configurable grading scales, class teacher comments and student subject selections, is performed by `init_db()` on app startup. Startup also adds the P.O. Box and UNEB centre-number columns to existing school databases.
 - An Alembic baseline is included for future schema migration workflows.
 
 SQLite is suitable for single-computer development/testing. For simultaneous use by many staff over a network, migrate to PostgreSQL and deploy behind an appropriate application server. Do not expose a local SQLite file over a shared network drive.
+
+### Streamlit Community Cloud
+
+Do not use the default SQLite database for a deployed school system. The app checkout is not durable storage, and a SQLite file created there may be unavailable or lost when the app restarts. Use a managed PostgreSQL database for hosted deployments:
+
+1. Create a PostgreSQL database with a provider such as Neon or Supabase.
+2. In Streamlit Community Cloud, open the app's **Settings → Secrets** and add the provider's connection URL:
+
+   ```toml
+   DATABASE_URL = "postgresql+psycopg://USER:PASSWORD@HOST:5432/DATABASE?sslmode=require"
+   ```
+
+   Replace the placeholders with the provider's values. Keep the URL in Streamlit Secrets; do not commit it to `.env`, source code, or GitHub. URL-encode special characters in the username or password.
+3. Reboot the app. The PostgreSQL user must be allowed to create and alter tables.
+
+The SQLite backup button only supports SQLite databases. For PostgreSQL, use the database provider's backup and restore features. Uploaded logos, student photos, and generated local backups also use the app filesystem; use durable object storage before relying on them in a hosted deployment.
 
 ## 10. Run automated tests
 
