@@ -2,6 +2,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 import re
+import json
 import pandas as pd
 import plotly.express as px
 import streamlit as st
@@ -15,6 +16,9 @@ from school_app.models import (
     ClassTeacherComment, MarkCorrectionRequest, FeeStructure, FeeCharge, FeeCredit, FeePayment,
     Requirement, RequirementSubmission, Attendance, Announcement, AuditLog,
     SubscriptionPlan, Subscription, PlatformPayment,
+    StudentProject, ProjectCompetencyScore, ProjectEvidence,
+    CurriculumTopic, SchemeOfWork, SchemeRow, SchemeVersion, SchemeApproval,
+    AOIAssessment,
 )
 from school_app.security import hash_password, can_access_school
 from school_app.services.auth import (
@@ -41,12 +45,27 @@ from school_app.services.academics import (
     set_student_subjects,
 )
 from school_app.services.operations import (
-    add_class, add_stream, add_subject, add_academic_year, set_active_term,
+    add_class, update_class, delete_class, add_stream, add_subject,
+    update_subject, delete_subject, add_academic_year, set_active_term,
     assign_teacher, create_requirement, update_requirement, delete_requirement,
-    record_requirement, save_attendance, create_announcement,
+    record_requirement, save_attendance, save_attendance_register, create_announcement,
 )
 from school_app.reporting import (
     receipt_pdf, report_card_pdf, report_cards_pdf, dataframe_excel_bytes,
+    project_progress_card_pdf, project_marksheet_pdf,
+    scheme_work_excel, scheme_work_docx, scheme_work_pdf,
+)
+from school_app.services.projects import (
+    PROJECT_SUBCOMPETENCIES, COMPETENCY_NAMES, COMPETENCY_MAXIMA,
+    active_competencies, _indicator_labels, get_or_create_project,
+    save_project_scores, save_project_score_matrix, project_totals, save_project_evidence,
+)
+from school_app.services.schemes import (
+    generate_scheme, import_curriculum_workbook, load_school_scheme_banks,
+    save_scheme_of_work,
+)
+from school_app.services.aoi import (
+    save_aoi_assessment, save_aoi_assessment_matrix, upload_aoi_evidence,
 )
 from school_app.backup import create_sqlite_backup
 
@@ -207,8 +226,7 @@ def changes_saved(details=None):
     message = "Changes have been saved."
     if details:
         message = f"{message} {details}"
-    st.session_state["saved_change_notice"] = message
-    st.rerun()
+    st.success(message)
 
 
 def login_screen():
@@ -230,7 +248,11 @@ def login_screen():
                     create_super_admin(session, full_name, username, email, password)
                     changes_saved("Platform administrator was created. Sign in below.")
                 except Exception as exc: st.error(str(exc))
-    tab_login, tab_register = st.tabs(["Sign in", "Register a school"])
+    tab_login, tab_register = st.tabs(
+        ["Sign in", "Register a school"],
+        key="login_tabs",
+        on_change="rerun",
+    )
     with tab_login:
         with st.form("login_form"):
             username = st.text_input("Username", key="login_username")
@@ -514,6 +536,22 @@ def render_dashboard(user, school):
             st.write("")
             st.markdown(f"<div class='metric-card'><div class='metric-label'>Absent today</div><div class='metric-value'>{today_absent}</div><div class='metric-foot'>Attendance recorded for today</div></div>", unsafe_allow_html=True)
 
+    if role in {"Headteacher", "Deputy Headteacher", "Director of Studies"}:
+        recent_project_scores = list(session.scalars(select(AuditLog).where(
+            AuditLog.school_id == sid,
+            AuditLog.action == "PROJECT_SCORE_MATRIX_SAVED",
+        ).order_by(desc(AuditLog.created_at)).limit(5)).all())
+        if recent_project_scores:
+            section("Project assessment notifications")
+            for entry in recent_project_scores:
+                assessor = session.get(User, entry.user_id) if entry.user_id else None
+                with st.container(border=True):
+                    st.write(entry.details or "Project competency scores were entered.")
+                    st.caption(
+                        f"Entered by {assessor.full_name if assessor else 'staff'} · "
+                        f"{entry.created_at.strftime('%d %b %Y, %H:%M')}"
+                    )
+
     section("Latest school announcements")
     notices = session.scalars(select(Announcement).where(
         Announcement.school_id == sid,
@@ -562,7 +600,11 @@ def render_students(user, school):
     can_edit = role in {"Headteacher","Deputy Headteacher","Class Teacher"}
     if can_edit:
         with st.expander("＋ Register a new student", expanded=False):
-            single_tab, import_tab = st.tabs(["Add one student", "Import names from CSV"])
+            single_tab, import_tab = st.tabs(
+                ["Add one student", "Import names from CSV"],
+                key=f"student_entry_tabs_{sid}_{user['id']}",
+                on_change="rerun",
+            )
             with single_tab:
                 class_label=st.selectbox(
                     "Class",
@@ -881,7 +923,7 @@ def render_students(user, school):
                     try:
                         result=delete_student(session,sid,delete_map[selected_student],user["id"])
                         if result["photo_cleanup_error"]:
-                            st.session_state["saved_change_warning"] = (
+                            st.warning(
                                 "The student record was deleted, but the passport photo file could not be removed: "
                                 f"{result['photo_cleanup_error']}"
                             )
@@ -983,23 +1025,70 @@ def render_staff(user, school):
 def render_academics(user, school):
     sid=school.id; role=user["role"]
     hero("Academic setup", "Configure the school year, class structure, subjects, teaching assignments and assessment weights", "📚")
-    t1,t2,t3,t4,t5,t6=st.tabs([
-        "Classes & streams","Subjects & teachers","Academic calendar",
-        "Assessment weights","Grading scales","Student subjects",
-    ])
+    t1,t2,t3,t4,t5,t6=st.tabs(
+        [
+            "Classes & streams","Subjects & teachers","Academic calendar",
+            "Assessment weights","Grading scales","Student subjects",
+        ],
+        key=f"academics_tabs_{sid}_{user['id']}",
+        on_change="rerun",
+    )
     with t1:
         if role in {"Headteacher","Deputy Headteacher","Director of Studies"}:
             with st.form("add_class_form"):
                 a,b=st.columns(2)
-                with a: cname=st.text_input("Class name",placeholder="e.g. S.4 / P.7")
-                with b: level=st.selectbox("Education level",["Nursery","Primary","Lower Secondary","Upper Secondary","Other"])
-                ok=st.form_submit_button("Add class")
+                with a: cname=st.text_input("Class name",placeholder="e.g. S.4 / P.7",key=f"add_class_name_{sid}")
+                with b: level=st.selectbox("Education level",["Nursery","Primary","Lower Secondary","Upper Secondary","Other"],key=f"add_class_level_{sid}")
+                ok=st.form_submit_button("Add class",key=f"add_class_submit_{sid}")
             if ok:
                 try:
                     add_class(session,sid,cname,level)
                     changes_saved("Class was added.")
                 except Exception as exc: st.error(str(exc))
             classes=school_rows(ClassRoom,sid,ClassRoom.name)
+            if classes:
+                class_map=options(classes)
+                with st.expander("Edit or delete a class"):
+                    selected_class_label=st.selectbox(
+                        "Class to manage",list(class_map),key=f"class_to_manage_{sid}",
+                    )
+                    selected_class=session.get(ClassRoom,class_map[selected_class_label])
+                    with st.form(f"edit_class_form_{selected_class.id}"):
+                        updated_class_name=st.text_input(
+                            "Class name",value=selected_class.name,
+                        )
+                        updated_class_level=st.text_input(
+                            "Education level",value=selected_class.level or "",
+                        )
+                        save_class=st.form_submit_button("Save class changes")
+                    if save_class:
+                        try:
+                            update_class(
+                                session,sid,selected_class.id,updated_class_name,
+                                updated_class_level,user["id"],
+                            )
+                            changes_saved("Class details were updated.")
+                        except Exception as exc: st.error(str(exc))
+                    st.warning(
+                        "A class can only be deleted when it has no streams, students, "
+                        "marksheets, fee structures, requirements or other linked records."
+                    )
+                    with st.form(f"delete_class_form_{selected_class.id}"):
+                        confirm_class_delete=st.checkbox(
+                            f"I confirm deleting {selected_class.name}.",
+                            key=f"confirm_class_delete_{selected_class.id}",
+                        )
+                        delete_class_submit=st.form_submit_button(
+                            "Delete class",
+                            disabled=not confirm_class_delete,
+                        )
+                    if delete_class_submit:
+                        try:
+                            deleted_class_name=delete_class(
+                                session,sid,selected_class.id,user["id"],
+                            )
+                            changes_saved(f"Class {deleted_class_name} was deleted.")
+                        except Exception as exc: st.error(str(exc))
             if classes:
                 cm=options(classes)
                 with st.form("add_stream_form"):
@@ -1028,16 +1117,73 @@ def render_academics(user, school):
                 a,b=st.columns(2)
                 with a:
                     suggested=st.selectbox("Suggested subject",["Custom subject"]+suggestions)
-                    sname=st.text_input("Subject name",disabled=suggested!="Custom subject")
+                    sname=st.text_input(
+                        "Subject name",
+                        disabled=suggested!="Custom subject",
+                        key=f"add_subject_name_{sid}",
+                    )
                     if suggested!="Custom subject":
                         sname=suggested
-                with b: scode=st.text_input("Subject code",placeholder="e.g. PHY")
-                ok=st.form_submit_button("Add subject")
+                with b: scode=st.text_input("Subject code",placeholder="e.g. PHY",key=f"add_subject_code_{sid}")
+                ok=st.form_submit_button("Add subject",key=f"add_subject_submit_{sid}")
             if ok:
                 try:
                     add_subject(session,sid,sname,scode)
                     changes_saved("Subject was added.")
                 except Exception as exc: st.error(str(exc))
+        subjects=school_rows(Subject,sid,Subject.name)
+        if role in {"Headteacher","Deputy Headteacher","Director of Studies"} and subjects:
+            subject_map={f"{subject.name} ({subject.code})":subject.id for subject in subjects}
+            with st.expander("Edit or delete a subject"):
+                selected_subject_label=st.selectbox(
+                    "Subject to manage",list(subject_map),key=f"subject_to_manage_{sid}",
+                )
+                selected_subject=session.get(Subject,subject_map[selected_subject_label])
+                with st.form(f"edit_subject_form_{selected_subject.id}"):
+                    updated_subject_name=st.text_input(
+                        "Subject name",value=selected_subject.name,
+                        key=f"edit_subject_name_{sid}",
+                    )
+                    updated_subject_code=st.text_input(
+                        "Subject code",value=selected_subject.code,
+                        key=f"edit_subject_code_{sid}",
+                    )
+                    save_subject=st.form_submit_button(
+                        "Save subject changes",key=f"edit_subject_submit_{sid}",
+                    )
+                if save_subject:
+                    try:
+                        update_subject(
+                            session,sid,selected_subject.id,updated_subject_name,
+                            updated_subject_code,user["id"],
+                        )
+                        changes_saved("Subject details were updated.")
+                    except Exception as exc: st.error(str(exc))
+                st.warning(
+                    "Deleting a subject permanently removes its teaching assignments, "
+                    "student subject selections, marks, marksheets, correction requests "
+                    "and class teacher comments."
+                )
+                with st.form(f"delete_subject_form_{selected_subject.id}"):
+                    confirm_subject_delete=st.checkbox(
+                        f"I understand all records linked to {selected_subject.name} will be deleted.",
+                        key=f"confirm_subject_delete_{selected_subject.id}",
+                    )
+                    delete_subject_submit=st.form_submit_button(
+                        "Delete subject and all related records",
+                        disabled=not confirm_subject_delete,
+                    )
+                if delete_subject_submit:
+                    try:
+                        subject_name_to_delete=selected_subject.name
+                        removed=delete_subject(
+                            session,sid,selected_subject.id,user["id"],
+                        )
+                        removed_count=sum(removed.values())
+                        changes_saved(
+                            f"Subject {subject_name_to_delete} and {removed_count} related records were permanently deleted."
+                        )
+                    except Exception as exc: st.error(str(exc))
         subjects=school_rows(Subject,sid,Subject.name)
         st.dataframe(pd.DataFrame([{"Code":s.code,"Subject":s.name,"Active":s.active} for s in subjects]),width="stretch",hide_index=True)
         teachers=[u for u in school_rows(User,sid,User.full_name) if u.role in {"Teacher","Class Teacher","Director of Studies","Deputy Headteacher","Headteacher"} and u.is_active]
@@ -1291,13 +1437,21 @@ def render_fees(user, school):
         st.warning("Before configuring fees, create an academic year, terms and classes in Academics.")
         return
     if role=="Bursar":
-        t3,t4,t1,t2=st.tabs([
-            "Collect payment","Balances & history","Fee structure","Issue charges",
-        ])
+        t3,t4,t1,t2=st.tabs(
+            [
+                "Collect payment","Balances & history","Fee structure","Issue charges",
+            ],
+            key=f"fees_tabs_{sid}_{user['id']}",
+            on_change="rerun",
+        )
     else:
-        t1,t2,t3,t4=st.tabs([
-            "Fee structure","Issue charges","Collect payment","Balances & history",
-        ])
+        t1,t2,t3,t4=st.tabs(
+            [
+                "Fee structure","Issue charges","Collect payment","Balances & history",
+            ],
+            key=f"fees_tabs_{sid}_{user['id']}",
+            on_change="rerun",
+        )
     with t1:
         if can_config:
             with st.form("fee_line_form"):
@@ -1911,36 +2065,1291 @@ def render_marks(user, school):
                     changes_saved("Mark correction was rejected.")
 
 
-def render_attendance(user, school):
-    sid=school.id; role=user["role"]
-    hero("Student attendance", "Daily register and attendance history", "📍")
-    classes=school_rows(ClassRoom,sid,ClassRoom.name)
-    assignments=school_rows(TeachingAssignment,sid)
-    if role in {"Teacher","Class Teacher"}:
-        allowed={a.class_id for a in assignments if a.teacher_id==user["id"]}; classes=[c for c in classes if c.id in allowed]
-    if not classes: st.info("No classes are assigned or configured for this account."); return
-    with st.form("attendance_form"):
-        c1,c2=st.columns(2)
-        with c1: cl=st.selectbox("Class",[x.name for x in classes]); day=st.date_input("Attendance date",value=date.today())
-        with c2: st.caption("Select the class and date, then record status for each learner.")
-        ok=st.form_submit_button("Load attendance register")
-    class_id=next(c.id for c in classes if c.name==cl)
-    students=list(session.scalars(select(Student).where(Student.school_id==sid,Student.class_id==class_id,Student.status=="Active").order_by(Student.full_name)).all())
-    if students:
-        old={a.student_id:a for a in session.scalars(select(Attendance).where(Attendance.school_id==sid,Attendance.attendance_date==day,Attendance.student_id.in_([s.id for s in students]))).all()}
-        df=pd.DataFrame([{"Admission No.":s.admission_no,"Student":s.full_name,"Status":old[s.id].status if s.id in old else "Present","Remarks":old[s.id].remarks if s.id in old else ""} for s in students])
-        edited=st.data_editor(df,width="stretch",hide_index=True,disabled=["Admission No.","Student"],num_rows="fixed",key=f"attendance_{class_id}_{day}",column_config={"Status":st.column_config.SelectboxColumn("Status",options=["Present","Absent","Late","Sick","Excused"],required=True)})
-        if st.button("Save attendance register",type="primary"):
+def render_project_assessment(user, school):
+    sid = school.id
+    role = user["role"]
+    hero("S.3 / S.4 project assessment", "Enter competency scores for the whole class, review them, then save", "🧩")
+    if role in {"Headteacher", "Deputy Headteacher", "Director of Studies"}:
+        notifications = list(session.scalars(
+            select(AuditLog).where(
+                AuditLog.school_id == sid,
+                AuditLog.action == "PROJECT_SCORE_MATRIX_SAVED",
+            ).order_by(desc(AuditLog.created_at)).limit(10)
+        ).all())
+        if notifications:
+            st.subheader("Project score notifications")
+            st.dataframe(pd.DataFrame([{
+                "Date": item.created_at.strftime("%d %b %Y %H:%M"),
+                "Entered by": session.get(User, item.user_id).full_name if item.user_id and session.get(User, item.user_id) else "—",
+                "Scores entered": item.details or "",
+            } for item in notifications]), hide_index=True, width="stretch")
+
+    classes = school_rows(ClassRoom, sid, ClassRoom.name)
+    project_classes = [
+        classroom for classroom in classes
+        if re.search(r"\bS\.?\s*[34]\b", classroom.name, re.IGNORECASE)
+    ]
+    if role in {"Teacher", "Class Teacher"}:
+        assignments = school_rows(TeachingAssignment, sid)
+        assigned_class_ids = {
+            assignment.class_id for assignment in assignments
+            if assignment.teacher_id == user["id"]
+        }
+        project_classes = [classroom for classroom in project_classes if classroom.id in assigned_class_ids]
+    if not project_classes:
+        st.info("No S.3 or S.4 classes are configured or assigned to this account.")
+        return
+
+    streams = school_rows(Stream, sid, Stream.name)
+    years = school_rows(AcademicYear, sid, AcademicYear.name)
+    terms = school_rows(Term, sid, Term.number)
+    subjects = school_rows(Subject, sid, Subject.name)
+    if not years or not terms:
+        st.info("Create an academic year and terms before assessing projects.")
+        return
+
+    c1, c2, c3, c4 = st.columns(4)
+    with c1:
+        selected_class = st.selectbox(
+            "Class",
+            project_classes,
+            format_func=lambda classroom: classroom.name,
+            key="project_class",
+        )
+    class_streams = [stream for stream in streams if stream.class_id == selected_class.id]
+    with c2:
+        stream_options = {"All streams": None}
+        stream_options.update({stream.name: stream.id for stream in class_streams})
+        selected_stream_label = st.selectbox("Stream", list(stream_options), key="project_stream")
+        selected_stream_id = stream_options[selected_stream_label]
+    with c3:
+        selected_year = st.selectbox(
+            "Academic year",
+            years,
+            format_func=lambda year: year.name,
+            key="project_year",
+        )
+    year_terms = [term for term in terms if term.year_id == selected_year.id]
+    if not year_terms:
+        st.info("The selected academic year has no terms.")
+        return
+    with c4:
+        selected_term = st.selectbox(
+            "Term",
+            year_terms,
+            format_func=lambda term: term.name,
+            key="project_term",
+        )
+
+    students = list(session.scalars(
+        select(Student).where(
+            Student.school_id == sid,
+            Student.class_id == selected_class.id,
+            Student.status == "Active",
+        ).order_by(Student.full_name)
+    ).all())
+    if selected_stream_id is not None:
+        students = [student for student in students if student.stream_id == selected_stream_id]
+    if not students:
+        st.info("No active students match the selected class and stream.")
+        return
+
+    active_codes = active_competencies(selected_class.name, selected_term.name)
+    if active_codes:
+        st.caption(
+            "Active for this class and term: "
+            + ", ".join(f"{code}. {COMPETENCY_NAMES[code]}" for code in sorted(active_codes))
+        )
+    else:
+        st.caption("Choose any competency stage for this class and term.")
+
+    competencies = sorted(active_codes) if active_codes else ["1", "2", "3", "4"]
+    competency_code = st.selectbox(
+        "Competency level to assess",
+        competencies,
+        format_func=lambda code: f"Competency {code}: {COMPETENCY_NAMES[code]} (/ {COMPETENCY_MAXIMA[code]})",
+        key=f"project_competency_{selected_class.id}_{selected_term.id}",
+    )
+    competency_entries = [
+        (code, name, maximum)
+        for competency, code, name, maximum in PROJECT_SUBCOMPETENCIES
+        if competency == competency_code
+    ]
+
+    existing_projects = {
+        project.student_id: project for project in session.scalars(select(StudentProject).where(
+            StudentProject.school_id == sid,
+            StudentProject.student_id.in_([student.id for student in students]),
+            StudentProject.cohort_year == selected_year.name,
+        )).all()
+    }
+    project_ids = [project.id for project in existing_projects.values()]
+    existing_score_rows = {}
+    if project_ids:
+        existing_score_rows = {
+            (row.project_id, row.sub_competency_code): row
+            for row in session.scalars(select(ProjectCompetencyScore).where(
+                ProjectCompetencyScore.project_id.in_(project_ids),
+                ProjectCompetencyScore.competency_code == competency_code,
+            )).all()
+        }
+
+    score_columns = {
+        f"{code} {name} (max {maximum})": (code, maximum)
+        for code, name, maximum in competency_entries
+    }
+    matrix_rows = []
+    for student in students:
+        project = existing_projects.get(student.id)
+        row = {"Student": student.full_name, "Admission No.": student.admission_no}
+        project_scores = [
+            existing_score_rows.get((project.id, code))
+            for code, _, _ in competency_entries
+        ] if project else []
+        row["N/A"] = bool(project_scores) and all(
+            score is not None and score.is_na for score in project_scores
+        )
+        for column, (code, _) in score_columns.items():
+            saved = existing_score_rows.get((project.id, code)) if project else None
+            row[column] = float(saved.score_obtained) if saved and saved.score_obtained is not None else None
+        matrix_rows.append(row)
+    matrix_df = pd.DataFrame(matrix_rows, columns=["Student", "Admission No.", "N/A", *score_columns])
+    matrix_key = (
+        f"{selected_class.id}_{selected_stream_id or 'all'}_{selected_year.id}_"
+        f"{selected_term.id}_{competency_code}"
+    )
+    review_state_key = f"project_matrix_review_{matrix_key}"
+    project_column_config = {
+        "N/A": st.column_config.CheckboxColumn(
+            "Competency not assessed",
+            default=False,
+        )
+    }
+    project_column_config.update({
+        column: st.column_config.NumberColumn(
+            column,
+            min_value=0,
+            max_value=maximum,
+            step=1,
+            required=False,
+        )
+        for column, (_, maximum) in score_columns.items()
+    })
+    edited_scores = st.data_editor(
+        matrix_df,
+        hide_index=True,
+        num_rows="fixed",
+        width="stretch",
+        disabled=["Student", "Admission No."],
+        column_config=project_column_config,
+        key=f"project_matrix_editor_{matrix_key}",
+    )
+    current_matrix_signature = edited_scores.to_json(orient="split", date_format="iso")
+    review = st.session_state.get(review_state_key)
+    if review and review["signature"] != current_matrix_signature:
+        st.session_state.pop(review_state_key, None)
+        review = None
+    review_clicked = st.button(
+        "Review scores",
+        type="primary",
+        key=f"review_project_matrix_{matrix_key}",
+    )
+    if review_clicked:
+        reviewed = {}
+        na_student_ids = []
+        preview_rows = []
+        validation_error = None
+        for index, student in enumerate(students):
+            scores = {}
+            is_na = edited_scores.iloc[index]["N/A"]
+            if not pd.isna(is_na) and is_na:
+                na_student_ids.append(student.id)
+            preview_row = {"Student": student.full_name, "Competency not assessed": bool(is_na)}
+            for column, (code, maximum) in score_columns.items():
+                value = edited_scores.iloc[index][column]
+                if pd.isna(value):
+                    preview_row[column] = ""
+                    continue
+                try:
+                    value = float(value)
+                except (TypeError, ValueError):
+                    validation_error = f"{student.full_name}: {code} score must be numeric."
+                    break
+                if value < 0 or value > maximum:
+                    validation_error = f"{student.full_name}: {code} score must be between 0 and {maximum}."
+                    break
+                scores[code] = value
+                preview_row[column] = value
+            if is_na and scores:
+                validation_error = f"{student.full_name}: clear the scores before marking this competency not assessed."
+            if validation_error:
+                break
+            if scores:
+                reviewed[student.id] = scores
+            preview_rows.append(preview_row)
+        if validation_error:
+            st.error(validation_error)
+        elif not reviewed and not na_student_ids:
+            st.error("Enter at least one score before reviewing.")
+        else:
+            st.session_state[review_state_key] = {
+                "scores": reviewed,
+                "na_student_ids": na_student_ids,
+                "rows": preview_rows,
+                "signature": current_matrix_signature,
+            }
+
+    review = st.session_state.get(review_state_key)
+    if review:
+        st.subheader("Review before saving")
+        st.dataframe(pd.DataFrame(review["rows"]), hide_index=True, width="stretch")
+        if st.button("Save reviewed scores", type="primary", key=f"save_project_matrix_{matrix_key}"):
             try:
-                for i,row in edited.iterrows(): save_attendance(session,sid,students[i].id,day,row["Status"],user["id"],row.get("Remarks"))
-                audit_event(user,"ATTENDANCE_REGISTER_SAVED","Attendance",None,f"Class {cl}, {day}")
-                changes_saved("Attendance was saved.")
-            except Exception as exc: st.error(str(exc))
+                count = save_project_score_matrix(
+                    session,
+                    sid,
+                    selected_class.id,
+                    [student.id for student in students],
+                    selected_year.name,
+                    selected_term.name,
+                    user["id"],
+                    competency_code,
+                    review["scores"],
+                    review["na_student_ids"],
+                )
+                st.session_state.pop(review_state_key, None)
+                changes_saved(f"Scores for {count} student(s) were saved; school leadership was notified.")
+                st.rerun()
+            except Exception as exc:
+                session.rollback()
+                st.error(str(exc))
+
+    student_options = {
+        f"{student.admission_no} — {student.full_name}": student
+        for student in students
+    }
+    selected_student_label = st.selectbox(
+        "Student details and evidence",
+        list(student_options),
+        key="project_student_details",
+    )
+    selected_student = student_options[selected_student_label]
+    project = existing_projects.get(selected_student.id)
+
+    with st.container(border=True):
+        project_theme = st.text_input(
+            "Project theme",
+            value=project.project_theme if project else "",
+            key=f"project_theme_{selected_student.id}",
+        )
+        project_title = st.text_input(
+            "Project title",
+            value=project.project_title if project else "",
+            key=f"project_title_{selected_student.id}",
+        )
+        weight = st.number_input(
+            "School report weighting (%)",
+            min_value=0.0,
+            max_value=100.0,
+            value=float(project.report_weight_percent if project else 100),
+            step=1.0,
+            key=f"project_weight_{selected_student.id}",
+        )
+        if st.button("Save project details", key=f"save_project_details_{selected_student.id}"):
+            try:
+                get_or_create_project(
+                    session,
+                    sid,
+                    selected_student.id,
+                    selected_year.name,
+                    user["id"],
+                    project_theme,
+                    project_title,
+                    weight,
+                )
+                changes_saved("Project details were saved.")
+                st.rerun()
+            except Exception as exc:
+                st.error(str(exc))
+
+    project = session.scalar(select(StudentProject).where(
+        StudentProject.school_id == sid,
+        StudentProject.student_id == selected_student.id,
+        StudentProject.cohort_year == selected_year.name,
+    ))
+    if project:
+        totals = project_totals(session, project.id)
+        c1, c2, c3, c4 = st.columns(4)
+        with c1:
+            metric("Raw project mark", f"{totals['raw_total']:g} / 128")
+        with c2:
+            metric("Raw percentage", f"{totals['raw_percentage']:.1f}%")
+        with c3:
+            metric("Report weighting", f"{totals['report_weight_percent']:g}%")
+        with c4:
+            metric("Weighted mark", f"{totals['weighted_percentage']:.1f}")
+
+        if "4" in active_codes:
+            with st.expander("Project dissemination evidence", expanded=True):
+                evidence_rows = list(session.scalars(select(ProjectEvidence).where(
+                    ProjectEvidence.project_id == project.id
+                ).order_by(ProjectEvidence.created_at)).all())
+                if evidence_rows:
+                    evidence_df = pd.DataFrame([{
+                        "Caption": evidence.caption or "—",
+                        "File": Path(evidence.file_path).name,
+                        "Uploaded": evidence.created_at.strftime("%d %b %Y"),
+                    } for evidence in evidence_rows])
+                    st.dataframe(evidence_df, hide_index=True, width="stretch")
+                evidence_file = st.file_uploader(
+                    "Attach a dissemination project picture",
+                    type=["jpg", "jpeg", "png"],
+                    key=f"project_evidence_{project.id}",
+                )
+                evidence_caption = st.text_input(
+                    "Picture caption",
+                    key=f"project_evidence_caption_{project.id}",
+                )
+                if st.button("Upload project picture", key=f"upload_project_evidence_{project.id}") and evidence_file:
+                    try:
+                        save_project_evidence(
+                            session,
+                            sid,
+                            project.id,
+                            evidence_file.getvalue(),
+                            evidence_file.name,
+                            evidence_caption,
+                            user["id"],
+                        )
+                        changes_saved("Project dissemination evidence was uploaded.")
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(str(exc))
+
+        st.subheader("Exports")
+        b1, b2, b3 = st.columns(3)
+        competency_rows = {}
+        rows = session.scalars(select(ProjectCompetencyScore).where(
+            ProjectCompetencyScore.project_id == project.id
+        )).all()
+        for competency_code in ["1", "2", "3", "4"]:
+            entries = [row for row in rows if row.competency_code == competency_code]
+            if entries:
+                competency_rows[competency_code] = {
+                    "total": sum(float(row.score_obtained or 0) for row in entries),
+                    "maximum": COMPETENCY_MAXIMA[competency_code],
+                    "is_na": all(row.is_na for row in entries),
+                }
+        with b1:
+            if st.button("Download progress card (PDF)", key=f"project_card_pdf_{project.id}"):
+                pdf = project_progress_card_pdf(
+                    school, selected_student, project, totals, competency_rows
+                )
+                st.download_button(
+                    "Save progress card",
+                    pdf,
+                    f"project_progress_card_{selected_student.admission_no}.pdf",
+                    "application/pdf",
+                    key=f"project_card_download_{project.id}",
+                )
+        with b2:
+            marksheet_row = {
+                "Student": selected_student.full_name,
+                "C1": "N/A" if competency_rows.get("1", {}).get("is_na") else f"{competency_rows.get('1', {}).get('total', 0):g}",
+                "C2": "N/A" if competency_rows.get("2", {}).get("is_na") else f"{competency_rows.get('2', {}).get('total', 0):g}",
+                "C3": "N/A" if competency_rows.get("3", {}).get("is_na") else f"{competency_rows.get('3', {}).get('total', 0):g}",
+                "C4": "N/A" if competency_rows.get("4", {}).get("is_na") else f"{competency_rows.get('4', {}).get('total', 0):g}",
+                "Total": f"{totals['raw_total']:g}",
+                "Weighted %": f"{totals['weighted_percentage']:.1f}",
+            }
+            excel_df = pd.DataFrame([marksheet_row])
+            excel_bytes = dataframe_excel_bytes(excel_df, "Project Marks")
+            st.download_button(
+                "Download current student Excel",
+                excel_bytes,
+                f"project_marks_{selected_student.admission_no}.xlsx",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key=f"project_excel_{project.id}",
+            )
+        with b3:
+            if st.button("Download class PDF", key=f"project_class_pdf_{selected_class.id}_{selected_term.id}"):
+                class_rows = []
+                for student in students:
+                    student_project = session.scalar(select(StudentProject).where(
+                        StudentProject.school_id == sid,
+                        StudentProject.student_id == student.id,
+                        StudentProject.cohort_year == selected_year.name,
+                    ))
+                    if not student_project:
+                        continue
+                    student_totals = project_totals(session, student_project.id)
+                    student_score_rows = session.scalars(select(ProjectCompetencyScore).where(
+                        ProjectCompetencyScore.project_id == student_project.id
+                    )).all()
+                    values = {}
+                    for code in ["1", "2", "3", "4"]:
+                        code_rows = [row for row in student_score_rows if row.competency_code == code]
+                        if code_rows and all(row.is_na for row in code_rows):
+                            values[code] = "N/A"
+                        else:
+                            values[code] = f"{sum(float(row.score_obtained or 0) for row in code_rows):g}"
+                    class_rows.append({
+                        "Student": student.full_name,
+                        "C1": values["1"],
+                        "C2": values["2"],
+                        "C3": values["3"],
+                        "C4": values["4"],
+                        "Total": f"{student_totals['raw_total']:g}",
+                        "Weighted %": f"{student_totals['weighted_percentage']:.1f}",
+                    })
+                pdf = project_marksheet_pdf(
+                    school,
+                    selected_class.name,
+                    selected_term.name,
+                    selected_year.name,
+                    class_rows,
+                )
+                st.download_button(
+                    "Save class marksheet",
+                    pdf,
+                    f"{selected_class.name}_project_marks_{selected_term.name}_{selected_year.name}.pdf",
+                    "application/pdf",
+                    key=f"project_class_pdf_download_{selected_class.id}_{selected_term.id}",
+                )
+
+
+def render_scheme_of_work(user, school):
+    sid = school.id
+    role = user["role"]
+    hero("Scheme of Work", "Generate, edit, save and export a term scheme from imported curriculum databases", "📚")
+    years = school_rows(AcademicYear, sid, AcademicYear.name)
+    terms = school_rows(Term, sid, Term.number)
+    classes = school_rows(ClassRoom, sid, ClassRoom.name)
+    subjects = school_rows(Subject, sid, Subject.name)
+    assignments = school_rows(TeachingAssignment, sid)
+    if role in {"Teacher", "Class Teacher"}:
+        assignments = [item for item in assignments if item.teacher_id == user["id"]]
+    allowed_pairs = {(item.class_id, item.subject_id) for item in assignments}
+    assigned_classes = [item for item in classes if any(pair[0] == item.id for pair in allowed_pairs)]
+    assigned_subjects = [item for item in subjects if any(pair[1] == item.id for pair in allowed_pairs)]
+    if not years or not terms:
+        st.info("Configure academic years and terms before creating schemes.")
+        return
+    if role in {"Teacher", "Class Teacher"} and not assigned_classes:
+        st.warning("No teaching assignments are linked to your account.")
+        return
+
+    curriculum_topic_count = session.scalar(select(func.count(CurriculumTopic.id))) or 0
+    st.caption(f"{curriculum_topic_count} curriculum topics are loaded from the bundled and imported curriculum books.")
+    tab_generate, tab_schemes = st.tabs(["Generate scheme", "My schemes"])
+    with tab_generate:
+        if role in {"Headteacher", "Deputy Headteacher", "Director of Studies"}:
+            st.info("Leadership accounts can view submitted schemes from the approval list.")
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            selected_class = st.selectbox(
+                "Class",
+                assigned_classes or classes,
+                format_func=lambda item: item.name,
+                key="scheme_class",
+            )
+        available_subjects = [
+            item for item in (assigned_subjects or subjects)
+            if (role not in {"Teacher", "Class Teacher"}
+                or (selected_class.id, item.id) in allowed_pairs)
+        ]
+        if not available_subjects:
+            st.info("No subject is assigned to this class.")
+            return
+        with c2:
+            selected_subject = st.selectbox(
+                "Subject",
+                available_subjects,
+                format_func=lambda item: item.name,
+                key="scheme_subject",
+            )
+        active_year = next((item for item in years if item.is_active), years[0])
+        active_term = next(
+            (item for item in terms if item.is_active and item.year_id == active_year.id),
+            next((item for item in terms if item.year_id == active_year.id), None),
+        )
+        with c3:
+            year_label = st.selectbox(
+                "Academic year",
+                [item.name for item in years],
+                index=max(0, [item.name for item in years].index(active_year.name)),
+            )
+            year_id = next(item.id for item in years if item.name == year_label)
+            year_terms = [item for item in terms if item.year_id == year_id]
+            term_label = st.selectbox(
+                "Term",
+                [item.name for item in year_terms],
+                index=max(
+                    0,
+                    [item.name for item in year_terms].index(active_term.name)
+                    if active_term and active_term in year_terms else 0,
+                ),
+            )
+
+        level = "A" if re.search(r"\bS\.?\s*[56]\b", selected_class.name, re.I) else "O"
+        stream_options = {"All streams": None}
+        class_streams = [stream for stream in school_rows(Stream, sid, Stream.name)
+                         if stream.class_id == selected_class.id]
+        stream_options.update({stream.name: stream.id for stream in class_streams})
+        c4, c5, c6 = st.columns(3)
+        with c4:
+            weeks = st.number_input(
+                "Weeks in term",
+                min_value=6,
+                max_value=20,
+                value=11 if level == "A" else 13,
+                step=1,
+            )
+        with c5:
+            periods_per_week = st.number_input(
+                "Periods per week",
+                min_value=1,
+                max_value=30,
+                value=9 if level == "A" else 4,
+                step=1,
+            )
+        with c6:
+            stream_label = st.selectbox("Stream", list(stream_options))
+
+        include_midterm = st.toggle(
+            "Include mid-term examinations",
+            value=level == "O",
+            key="scheme_midterm_toggle",
+        )
+        mid_week = st.number_input(
+            "Mid-term exam week",
+            min_value=1,
+            max_value=int(weeks),
+            value=6,
+            disabled=not include_midterm,
+        )
+        include_endterm = st.toggle(
+            "Include end-of-term examinations",
+            value=level == "O",
+            key="scheme_endterm_toggle",
+        )
+        end_week = st.number_input(
+            "End-of-term exam week",
+            min_value=1,
+            max_value=int(weeks),
+            value=int(weeks),
+            disabled=not include_endterm,
+        )
+        include_week1 = st.toggle(
+            "Include week-1 review",
+            value=(level == "O" and term_label not in {"Term 1", "1"}),
+        )
+        skipped_labels = st.multiselect(
+            "Weeks to skip",
+            [str(week) for week in range(1, int(weeks) + 1)],
+        )
+        content_mode = st.segmented_control(
+            "Content mode",
+            ["Basic", "Enriched"],
+            key="scheme_content_mode",
+        )
+
+        if st.button("Generate scheme", type="primary", key="generate_scheme"):
+            curriculum_rows = [
+                {
+                    "subject": row.subject,
+                    "class_name": row.class_name,
+                    "term_set": row.term_set,
+                    "theme": row.theme,
+                    "topic": row.topic,
+                    "competency": row.competency,
+                    "learning_outcomes_raw": row.learning_outcomes_raw,
+                    "subject_content": row.subject_content,
+                    "evidence_of_achievement": row.evidence_of_achievement,
+                    "duration_periods": row.duration_periods,
+                }
+                for row in session.scalars(select(CurriculumTopic)).all()
+            ]
+            banks = load_school_scheme_banks(
+                session, sid, selected_subject.name, selected_class.name
+            )
+            generated = generate_scheme({
+                "class_name": selected_class.name,
+                "subject": selected_subject.name,
+                "term": term_label,
+                "weeks": int(weeks),
+                "periods_per_week": int(periods_per_week),
+                "include_midterm": include_midterm,
+                "mid_term_week": int(mid_week),
+                "include_endterm": include_endterm,
+                "end_term_week": int(end_week),
+                "include_week1_review": include_week1,
+                "skipped_weeks": [int(value) for value in skipped_labels],
+                "skip_reasons": {},
+                "content_mode": content_mode,
+            }, curriculum_rows, banks=banks)
+            st.session_state["scheme_preview_rows"] = generated["rows"]
+            st.session_state["scheme_preview_warnings"] = generated["warnings"]
+            st.session_state["scheme_preview_allocations"] = generated["allocations"]
+            if not generated["rows"]:
+                for warning in generated["warnings"]:
+                    st.warning(warning)
+            st.session_state["scheme_preview_identity"] = {
+                "class_name": selected_class.name,
+                "subject_id": selected_subject.id,
+                "subject": selected_subject.name,
+                "term": term_label,
+                "year": year_label,
+                "level": level,
+                "stream": stream_label if stream_label != "All streams" else None,
+                "settings": {
+                    "weeks": int(weeks),
+                    "periods_per_week": int(periods_per_week),
+                    "include_midterm": include_midterm,
+                    "include_endterm": include_endterm,
+                    "include_week1_review": include_week1,
+                    "skipped_weeks": [int(value) for value in skipped_labels],
+                    "content_mode": content_mode,
+                },
+            }
+
+        preview_rows = st.session_state.get("scheme_preview_rows")
+        if preview_rows:
+            for warning in st.session_state.get("scheme_preview_warnings", []):
+                st.warning(warning)
+            allocations = st.session_state.get("scheme_preview_allocations", [])
+            if allocations:
+                with st.expander("Period allocation summary"):
+                    st.dataframe(
+                        pd.DataFrame(allocations),
+                        hide_index=True,
+                        width="stretch",
+                    )
+            identity = st.session_state["scheme_preview_identity"]
+            level = identity["level"]
+            df_columns = (
+                [
+                    "Week", "Periods", "Topic", "Competency", "Learning Outcomes",
+                    "Subject Content", "Methodology", "Materials", "Evidence",
+                    "References", "Remarks",
+                ] if level == "A" else
+                [
+                    "Week", "Periods", "Topic", "Competency", "Learning Outcomes",
+                    "Methodology", "Materials", "References", "Remarks",
+                ]
+            )
+            preview_df = pd.DataFrame([
+                (
+                    {
+                        "Week": row["week_no"] or "",
+                        "Periods": row["periods"],
+                        "Topic": row["topic"] or "",
+                        "Competency": row["competency"] or "",
+                        "Learning Outcomes": row["learning_outcomes"] or "",
+                        "Subject Content": row["subject_content"] or "",
+                        "Methodology": row["methodology"] or "",
+                        "Materials": row["materials"] or "",
+                        "Evidence": row["evidence"] or "",
+                        "References": row["references"] or "",
+                        "Remarks": row["remarks"] or "",
+                    } if level == "A" else
+                    {
+                        "Week": row["week_no"] or "",
+                        "Periods": row["periods"],
+                        "Topic": row["topic"] or "",
+                        "Competency": row["competency"] or "",
+                        "Learning Outcomes": row["learning_outcomes"] or "",
+                        "Methodology": row["methodology"] or "",
+                        "Materials": row["materials"] or "",
+                        "References": row["references"] or "",
+                        "Remarks": row["remarks"] or "",
+                    }
+                )
+                for row in preview_rows
+            ], columns=df_columns)
+            edited = st.data_editor(
+                preview_df,
+                hide_index=True,
+                num_rows="dynamic",
+                width="stretch",
+                key="scheme_preview_editor",
+            )
+
+            edited_rows = []
+            for index, row in edited.iterrows():
+                edited_rows.append({
+                    "week_no": int(row["Week"]) if str(row["Week"]).strip().isdigit() else None,
+                    "row_type": "teaching",
+                    "periods": int(row["Periods"] or 0),
+                    "topic": row["Topic"] or "",
+                    "competency": row["Competency"] or "",
+                    "learning_outcomes": row["Learning Outcomes"] or "",
+                    "subject_content": row.get("Subject Content", "") or "",
+                    "methodology": row["Methodology"] or "",
+                    "materials": row["Materials"] or "",
+                    "evidence": row.get("Evidence", "") or "",
+                    "references": row["References"] or "",
+                    "remarks": row["Remarks"] or "",
+                    "sort_order": index + 1,
+                })
+
+            b1, b2, b3, b4 = st.columns(4)
+            with b1:
+                save = st.button("Save as draft", type="primary", key="save_scheme_draft")
+            with b2:
+                submit = st.button("Submit for approval", key="submit_scheme")
+            roman_term = {
+                "Term 1": "I", "Term 2": "II", "Term 3": "III",
+            }.get(identity["term"], identity["term"])
+            class_label = identity["class_name"].replace("Senior ", "S.")
+            if re.fullmatch(r"S\.? ?[1-6]", class_label):
+                class_label = re.sub(r"S\.? ?", "S.", class_label)
+            file_stem = f"{class_label} {identity['subject']} Scheme Term {roman_term} {identity['year']} - {user['full_name']}"
+            with b3:
+                try:
+                    pdf = scheme_work_pdf(
+                        school, user["full_name"], class_label,
+                        identity["subject"], roman_term, identity["year"],
+                        edited_rows, level,
+                    )
+                    st.download_button(
+                        "Download PDF",
+                        pdf,
+                        f"{file_stem}.pdf",
+                        "application/pdf",
+                        key="download_scheme_pdf",
+                    )
+                except Exception as exc:
+                    st.error(str(exc))
+            with b4:
+                excel = scheme_work_excel(edited_rows, level)
+                st.download_button(
+                    "Download Excel",
+                    excel,
+                    f"{file_stem}.xlsx",
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    key="download_scheme_excel",
+                )
+            try:
+                docx = scheme_work_docx(
+                    school.name, user["full_name"], class_label,
+                    identity["subject"], roman_term, identity["year"],
+                    edited_rows, level,
+                )
+                st.download_button(
+                    "Download Word",
+                    docx,
+                    f"{file_stem}.docx",
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    key="download_scheme_docx",
+                )
+            except Exception as exc:
+                st.caption(str(exc))
+
+            if save or submit:
+                identity = st.session_state["scheme_preview_identity"]
+                try:
+                    save_scheme_of_work(
+                        session,
+                        sid,
+                        user["id"],
+                        identity,
+                        edited_rows,
+                        submit=submit,
+                    )
+                    changes_saved("Scheme was submitted." if submit else "Scheme was saved as draft.")
+                except Exception as exc:
+                    session.rollback()
+                    st.error(str(exc))
+
+        if role in {"Headteacher", "Deputy Headteacher", "Director of Studies"}:
+            with st.expander("Import curriculum workbook"):
+                workbook = st.file_uploader(
+                    "Senior 1–6 curriculum workbook",
+                    type=["xlsx"],
+                    key="curriculum_workbook",
+                )
+                if workbook and st.button("Import curriculum", key="import_curriculum"):
+                    import_path = UPLOAD_DIR / "curriculum_imports"
+                    import_path.mkdir(parents=True, exist_ok=True)
+                    target = import_path / workbook.name
+                    target.write_bytes(workbook.getvalue())
+                    try:
+                        result = import_curriculum_workbook(session, target)
+                        changes_saved(
+                            f"Imported {result['imported']} rows; updated {result['updated']} rows."
+                        )
+                        if result["bad_rows"]:
+                            st.warning(f"Rows skipped due to missing required fields: {result['bad_rows']}")
+                    except Exception as exc:
+                        st.error(str(exc))
+
+    with tab_schemes:
+        q = select(SchemeOfWork).where(SchemeOfWork.school_id == sid)
+        if role in {"Teacher", "Class Teacher"}:
+            q = q.where(SchemeOfWork.teacher_id == user["id"])
+        schemes = list(session.scalars(q.order_by(SchemeOfWork.updated_at.desc())).all())
+        if not schemes:
+            st.info("No schemes have been saved.")
+            return
+        rows = []
+        for scheme in schemes:
+            subject = session.get(Subject, scheme.subject_id)
+            teacher = session.get(User, scheme.teacher_id)
+            rows.append({
+                "Subject": subject.name if subject else "—",
+                "Class": scheme.class_name,
+                "Stream": scheme.stream or "All",
+                "Term": scheme.term,
+                "Year": scheme.year,
+                "Status": scheme.status,
+                "Last edited": scheme.updated_at.strftime("%d %b %Y"),
+                "Teacher": teacher.full_name if teacher else "—",
+                "Scheme ID": scheme.id,
+            })
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+        for scheme in schemes:
+            with st.expander(f"Scheme #{scheme.id} · {scheme.class_name} · {scheme.status}"):
+                if role in {"Headteacher", "Deputy Headteacher", "Director of Studies"}:
+                    decision = st.segmented_control(
+                        "Approval decision",
+                        ["Approve", "Return"],
+                        key=f"scheme_decision_{scheme.id}",
+                    )
+                    comment = st.text_area(
+                        "Comment",
+                        key=f"scheme_comment_{scheme.id}",
+                    )
+                    if st.button("Record decision", key=f"scheme_decide_{scheme.id}", type="primary"):
+                        session.add(SchemeApproval(
+                            scheme_id=scheme.id,
+                            role=role,
+                            user_id=user["id"],
+                            decision="Approved" if decision == "Approve" else "Returned",
+                            comment=comment or None,
+                        ))
+                        scheme.status = "Approved" if decision == "Approve" else "Returned"
+                        session.commit()
+                        changes_saved(f"Scheme was marked {scheme.status.lower()}.")
+                        st.rerun()
+
+
+def render_aoi_assessment(user, school):
+    sid = school.id
+    role = user["role"]
+    hero("AOI Assessment", "Enter AOI scores for the class in a row-and-column marksheet", "🧠")
+    classes = school_rows(ClassRoom, sid, ClassRoom.name)
+    streams = school_rows(Stream, sid, Stream.name)
+    years = school_rows(AcademicYear, sid, AcademicYear.name)
+    terms = school_rows(Term, sid, Term.number)
+    subjects = school_rows(Subject, sid, Subject.name)
+    assignments = school_rows(TeachingAssignment, sid)
+    if role in {"Teacher", "Class Teacher"}:
+        assignments = [item for item in assignments if item.teacher_id == user["id"]]
+        allowed_class_ids = {item.class_id for item in assignments}
+        classes = [item for item in classes if item.id in allowed_class_ids]
+    if not classes or not years or not terms:
+        st.info("Configure classes, years and terms before recording AOI assessment.")
+        return
+
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        selected_class = st.selectbox(
+            "Class",
+            classes,
+            format_func=lambda item: item.name,
+            key="aoi_class",
+        )
+    class_streams = [item for item in streams if item.class_id == selected_class.id]
+    stream_options = {"All streams": None, **{item.name: item.id for item in class_streams}}
+    with c2:
+        stream_label = st.selectbox("Stream", list(stream_options), key="aoi_stream")
+        stream_id = stream_options[stream_label]
+    with c3:
+        selected_year = st.selectbox(
+            "Academic year",
+            years,
+            format_func=lambda item: item.name,
+            key="aoi_year",
+        )
+    year_terms = [item for item in terms if item.year_id == selected_year.id]
+    if not year_terms:
+        st.info("The selected academic year has no terms.")
+        return
+    selected_term = st.selectbox(
+        "Term",
+        year_terms,
+        format_func=lambda item: item.name,
+        key="aoi_term",
+    )
+    if role in {"Teacher", "Class Teacher"}:
+        assigned_subject_ids = {
+            item.subject_id for item in assignments
+            if item.class_id == selected_class.id
+        }
+        subjects = [item for item in subjects if item.id in assigned_subject_ids]
+    if not subjects:
+        st.info("No subject is assigned to this class and teacher.")
+        return
+    selected_subject = st.selectbox(
+        "Subject",
+        subjects,
+        format_func=lambda item: item.name,
+        key="aoi_subject",
+    )
+    students = list(session.scalars(
+        select(Student).where(
+            Student.school_id == sid,
+            Student.class_id == selected_class.id,
+            Student.status == "Active",
+        ).order_by(Student.full_name)
+    ).all())
+    if stream_id is not None:
+        students = [item for item in students if item.stream_id == stream_id]
+    if not students:
+        st.info("No active students match the selected filters.")
+        return
+
+    existing_assessments = list(session.scalars(select(AOIAssessment).where(
+        AOIAssessment.school_id == sid,
+        AOIAssessment.student_id.in_([student.id for student in students]),
+        AOIAssessment.year == selected_year.name,
+        AOIAssessment.term == selected_term.name,
+        AOIAssessment.subject == selected_subject.name,
+    )).all())
+    assessments_by_student = {item.student_id: item for item in existing_assessments}
+    existing_max = next(
+        (float(item.max_score) for item in existing_assessments if item.max_score),
+        20.0,
+    )
+    c1, c2 = st.columns(2)
+    with c1:
+        aoi_title = st.text_input(
+            "AOI title",
+            value=next(
+                (item.aoi_title for item in existing_assessments if item.aoi_title),
+                "",
+            ),
+            key=f"aoi_title_{selected_class.id}_{selected_subject.id}_{selected_term.id}",
+        )
+        max_score = st.number_input(
+            "Maximum AOI score",
+            min_value=1.0,
+            max_value=100.0,
+            value=existing_max,
+            step=1.0,
+            key=f"aoi_max_{selected_class.id}_{selected_subject.id}_{selected_term.id}",
+        )
+    with c2:
+        st.caption("Leave a score blank to leave that learner’s existing AOI score unchanged.")
+
+    aoi_rows = []
+    for student in students:
+        assessment = assessments_by_student.get(student.id)
+        aoi_rows.append({
+            "Student": student.full_name,
+            "Admission No.": student.admission_no,
+            "AOI Score": float(assessment.score_obtained) if assessment else None,
+            "Remark": assessment.remark if assessment else "",
+        })
+    aoi_df = pd.DataFrame(aoi_rows, columns=["Student", "Admission No.", "AOI Score", "Remark"])
+    matrix_key = f"{selected_class.id}_{stream_id or 'all'}_{selected_subject.id}_{selected_year.id}_{selected_term.id}"
+    review_key = f"aoi_matrix_review_{matrix_key}"
+    edited_aoi = st.data_editor(
+        aoi_df,
+        hide_index=True,
+        num_rows="fixed",
+        width="stretch",
+        disabled=["Student", "Admission No."],
+        column_config={
+            "AOI Score": st.column_config.NumberColumn(
+                f"AOI Score (max {max_score:g})",
+                min_value=0,
+                max_value=float(max_score),
+                step=.5,
+                required=False,
+            ),
+            "Remark": st.column_config.TextColumn("Remark", max_chars=500),
+        },
+        key=f"aoi_matrix_editor_{matrix_key}",
+    )
+    current_aoi_signature = (
+        f"{edited_aoi.to_json(orient='split', date_format='iso')}|"
+        f"{float(max_score):g}|{aoi_title.strip()}"
+    )
+    review = st.session_state.get(review_key)
+    if review and review["signature"] != current_aoi_signature:
+        st.session_state.pop(review_key, None)
+        review = None
+    review_clicked = st.button(
+        "Review AOI scores",
+        type="primary",
+        key=f"review_aoi_matrix_{matrix_key}",
+    )
+    if review_clicked:
+        reviewed = {}
+        preview_rows = []
+        validation_error = None
+        for index, student in enumerate(students):
+            score = edited_aoi.iloc[index]["AOI Score"]
+            remark = edited_aoi.iloc[index]["Remark"]
+            if pd.isna(score):
+                preview_score = ""
+            else:
+                try:
+                    score = float(score)
+                except (TypeError, ValueError):
+                    validation_error = f"{student.full_name}: AOI score must be numeric."
+                    break
+                if score < 0 or score > float(max_score):
+                    validation_error = f"{student.full_name}: AOI score must be between 0 and {float(max_score):g}."
+                    break
+                reviewed[student.id] = {"score": score, "remark": "" if pd.isna(remark) else str(remark)}
+                preview_score = score
+            preview_rows.append({
+                "Student": student.full_name,
+                "Admission No.": student.admission_no,
+                "AOI Score": preview_score,
+                "Remark": "" if pd.isna(remark) else str(remark),
+            })
+        if validation_error:
+            st.error(validation_error)
+        elif not reviewed:
+            st.error("Enter at least one AOI score before reviewing.")
+        else:
+            st.session_state[review_key] = {
+                "scores": reviewed,
+                "rows": preview_rows,
+                "signature": current_aoi_signature,
+            }
+
+    review = st.session_state.get(review_key)
+    if review:
+        st.subheader("Review before saving")
+        st.caption(f"{aoi_title or 'AOI'} · maximum score {float(max_score):g}")
+        st.dataframe(pd.DataFrame(review["rows"]), hide_index=True, width="stretch")
+        if st.button("Save reviewed AOI scores", type="primary", key=f"save_aoi_matrix_{matrix_key}"):
+            try:
+                count = save_aoi_assessment_matrix(
+                    session,
+                    sid,
+                    selected_class.id,
+                    selected_class.name,
+                    selected_subject.name,
+                    selected_year.name,
+                    selected_term.name,
+                    max_score,
+                    aoi_title,
+                    review["scores"],
+                    user["id"],
+                )
+                st.session_state.pop(review_key, None)
+                changes_saved(f"AOI scores for {count} student(s) were saved.")
+                st.rerun()
+            except Exception as exc:
+                session.rollback()
+                st.error(str(exc))
+
+    assessments = existing_assessments
+    if assessments:
+        student_map = {item.id: item for item in students}
+        export_rows = [{
+            "Student": student_map[item.student_id].full_name,
+            "Admission No.": student_map[item.student_id].admission_no,
+            "AOI": item.aoi_title or "—",
+            "Score": f"{item.score_obtained:g}/{item.max_score:g}",
+            "Percentage": f"{item.score_obtained / item.max_score * 100:.1f}%",
+            "Remark": item.remark or "",
+            "Evidence": "Yes" if item.evidence_path else "No",
+        } for item in assessments]
+        st.subheader("AOI marksheet")
+        st.dataframe(pd.DataFrame(export_rows), hide_index=True, width="stretch")
+        excel = dataframe_excel_bytes(pd.DataFrame(export_rows), "AOI Marks")
+        st.download_button(
+            "Download AOI Excel",
+            excel,
+            f"{selected_class.name}_{selected_subject.name}_AOI_{selected_term.name}_{selected_year.name}.xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key="download_aoi_excel",
+        )
+    if assessments:
+        with st.expander("Attach evidence to a saved AOI assessment"):
+            student_options = {
+                f"{item.admission_no} — {item.full_name}": item for item in students
+            }
+            evidence_student = st.selectbox(
+                "Student",
+                list(student_options),
+                key=f"aoi_evidence_student_{matrix_key}",
+            )
+            evidence_file = st.file_uploader(
+                "AOI evidence",
+                type=["jpg", "jpeg", "png", "pdf"],
+                key=f"aoi_evidence_upload_{matrix_key}",
+            )
+            if st.button("Upload AOI evidence", key=f"upload_aoi_evidence_{matrix_key}"):
+                assessment = assessments_by_student.get(evidence_student.id)
+                if not assessment:
+                    st.error("Save an AOI score for this student before attaching evidence.")
+                elif not evidence_file:
+                    st.error("Select an AOI evidence file.")
+                else:
+                    try:
+                        upload_aoi_evidence(
+                            session, sid, assessment.id, evidence_file.getvalue(),
+                            evidence_file.name, user["id"],
+                        )
+                        changes_saved("AOI evidence was uploaded.")
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(str(exc))
+
+
+def render_attendance(user, school):
+    sid = school.id
+    role = user["role"]
+    hero("Student attendance", "Select the assigned teacher and subject, then tick present students", "📍")
+    assignments = school_rows(TeachingAssignment, sid)
+    if role in {"Teacher", "Class Teacher"}:
+        assignments = [item for item in assignments if item.teacher_id == user["id"]]
+    if not assignments:
+        st.info("No teaching assignments are configured for this account.")
+        return
+
+    assigned_class_ids = {item.class_id for item in assignments}
+    classes = [
+        item for item in school_rows(ClassRoom, sid, ClassRoom.name)
+        if item.id in assigned_class_ids
+    ]
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        classroom = st.selectbox(
+            "Class",
+            classes,
+            format_func=lambda item: item.name,
+            key="attendance_class",
+        )
+    class_assignments = [item for item in assignments if item.class_id == classroom.id]
+    teacher_ids = {item.teacher_id for item in class_assignments}
+    teachers = [
+        item for item in school_rows(User, sid, User.full_name)
+        if item.id in teacher_ids and item.is_active
+    ]
+    with c2:
+        teacher = st.selectbox(
+            "Assigned teacher",
+            teachers,
+            format_func=lambda item: item.full_name,
+            key=f"attendance_teacher_{classroom.id}",
+        )
+    teacher_assignments = [
+        item for item in class_assignments if item.teacher_id == teacher.id
+    ]
+    subject_ids = {item.subject_id for item in teacher_assignments}
+    subjects = [
+        item for item in school_rows(Subject, sid, Subject.name)
+        if item.id in subject_ids and item.active
+    ]
+    with c3:
+        subject = st.selectbox(
+            "Assigned subject",
+            subjects,
+            format_func=lambda item: item.name,
+            key=f"attendance_subject_{classroom.id}_{teacher.id}",
+        )
+    if role in {"Teacher", "Class Teacher"} and teacher.id != user["id"]:
+        st.error("You can only record attendance for your own assigned lessons.")
+        return
+    day = st.date_input("Attendance date", value=date.today(), key="attendance_date")
+    students = list(session.scalars(select(Student).where(
+        Student.school_id == sid,
+        Student.class_id == classroom.id,
+        Student.status == "Active",
+    ).order_by(Student.full_name)).all())
+    if not students:
+        st.info("No active students are in this class.")
+        return
+
+    existing_attendance = {
+        row.student_id: row for row in session.scalars(select(Attendance).where(
+            Attendance.school_id == sid,
+            Attendance.attendance_date == day,
+            Attendance.student_id.in_([student.id for student in students]),
+        )).all()
+    }
+    attendance_df = pd.DataFrame([{
+        "Student": student.full_name,
+        "Admission No.": student.admission_no,
+        "Present": (
+            existing_attendance[student.id].status != "Absent"
+            if student.id in existing_attendance else True
+        ),
+        "Remarks": (
+            existing_attendance[student.id].remarks or ""
+            if student.id in existing_attendance else ""
+        ),
+    } for student in students], columns=["Student", "Admission No.", "Present", "Remarks"])
+    register_key = f"{classroom.id}_{teacher.id}_{subject.id}_{day}"
+    with st.form(f"attendance_register_{register_key}"):
+        edited_attendance = st.data_editor(
+            attendance_df,
+            width="stretch",
+            hide_index=True,
+            disabled=["Student", "Admission No."],
+            num_rows="fixed",
+            column_config={
+                "Present": st.column_config.CheckboxColumn("Present", default=True),
+                "Remarks": st.column_config.TextColumn("Remarks", max_chars=250),
+            },
+            key=f"attendance_editor_{register_key}",
+        )
+        save_clicked = st.form_submit_button("Save attendance register", type="primary")
+    if save_clicked:
+        try:
+            attendance_rows = {}
+            for index, student in enumerate(students):
+                row = edited_attendance.iloc[index]
+                present = row["Present"]
+                if pd.isna(present) or not isinstance(present, bool):
+                    raise ValueError(f"Set present or absent for {student.full_name}.")
+                attendance_rows[student.id] = {
+                    "present": present,
+                    "remarks": "" if pd.isna(row["Remarks"]) else str(row["Remarks"]),
+                }
+            count = save_attendance_register(
+                session,
+                sid,
+                classroom.id,
+                subject.id,
+                teacher.id,
+                day,
+                attendance_rows,
+                user["id"],
+            )
+            changes_saved(f"Attendance for {count} students was saved.")
+        except Exception as exc:
+            session.rollback()
+            st.error(str(exc))
+
     section("📈 Attendance history")
-    records=list(session.scalars(select(Attendance).where(Attendance.school_id==sid).order_by(desc(Attendance.attendance_date)).limit(250)).all())
+    records = list(session.scalars(
+        select(Attendance)
+        .join(Student, Attendance.student_id == Student.id)
+        .where(
+            Attendance.school_id == sid,
+            Student.class_id == classroom.id,
+        )
+        .order_by(desc(Attendance.attendance_date))
+        .limit(250)
+    ).all())
     if records:
-        rows=[{"Date":a.attendance_date,"Student":session.get(Student,a.student_id).full_name,"Status":a.status,"Remarks":a.remarks or ""} for a in records]
-        st.dataframe(pd.DataFrame(rows),width="stretch",hide_index=True)
+        rows = [{
+            "Date": item.attendance_date,
+            "Student": session.get(Student, item.student_id).full_name,
+            "Status": item.status,
+            "Remarks": item.remarks or "",
+        } for item in records]
+        st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
 
 
 def _student_report_data(
@@ -2147,7 +3556,11 @@ def render_reports(user, school):
     if not students:
         st.info("No linked students are available for report generation.")
         return
-    individual_tab,bulk_tab=st.tabs(["Individual report","Bulk class PDF"])
+    individual_tab,bulk_tab=st.tabs(
+        ["Individual report","Bulk class PDF"],
+        key=f"reports_tabs_{sid}_{user['id']}",
+        on_change="rerun",
+    )
     report_types=["Midterm Progress Report","Beginning of Term Report","End of Term Report"]
     if years and terms:
         with individual_tab:
@@ -2312,7 +3725,11 @@ def render_parent_portal(user, school):
     with b: metric("Class",cl.name if cl else "Not assigned","Current enrolment","🏫")
     balance=student_balance(session,sid,child.id)
     with c: metric("Total outstanding",money(balance["balance"]),"Across recorded charges","💳")
-    tabs=st.tabs(["Fees","Requirements","Attendance","Results"])
+    tabs=st.tabs(
+        ["Fees","Requirements","Attendance","Results"],
+        key=f"parent_portal_tabs_{sid}_{user['id']}",
+        on_change="rerun",
+    )
     with tabs[0]:
         st.write("**Fee account summary**")
         x,y,z=st.columns(3)
@@ -2496,14 +3913,6 @@ def render_backup(user):
     st.caption("Automatic restore is intentionally not enabled in this prototype. To restore, stop Streamlit, copy a verified backup over school.db, then restart the app. Test on a copy first.")
 
 def main():
-    saved_notice=st.session_state.get("saved_change_notice")
-    if saved_notice:
-        del st.session_state["saved_change_notice"]
-        st.success(saved_notice)
-    saved_warning=st.session_state.get("saved_change_warning")
-    if saved_warning:
-        del st.session_state["saved_change_warning"]
-        st.warning(saved_warning)
     if "user" not in st.session_state:
         login_screen(); return
     user=st.session_state.user
@@ -2533,15 +3942,15 @@ def main():
         elif user["role"]=="Bursar":
             nav_items=["Overview","Students","Fees","Announcements"]
         elif user["role"]=="Teacher":
-            nav_items=["Overview","Marks","Attendance","Reports","Announcements"]
+            nav_items=["Overview","Marks","Project Assessment","AOI Assessment","Scheme of Work","Attendance","Reports","Announcements"]
         elif user["role"]=="Class Teacher":
-            nav_items=["Overview","Students","Marks","Attendance","Reports","Announcements"]
+            nav_items=["Overview","Students","Marks","Project Assessment","AOI Assessment","Scheme of Work","Attendance","Reports","Announcements"]
         elif user["role"]=="Director of Studies":
-            nav_items=["Overview","Academics","Requirements","Marks","Attendance","Reports","Announcements","Audit"]
+            nav_items=["Overview","Academics","Requirements","Marks","Project Assessment","AOI Assessment","Scheme of Work","Attendance","Reports","Announcements","Audit"]
         elif user["role"]=="Deputy Headteacher":
-            nav_items=["Overview","Students","Staff & Parents","Academics","Requirements","Marks","Attendance","Reports","Announcements","Audit"]
+            nav_items=["Overview","Students","Staff & Parents","Academics","Requirements","Marks","Project Assessment","AOI Assessment","Scheme of Work","Attendance","Reports","Announcements","Audit"]
         else:
-            nav_items=["Overview","Students","Staff & Parents","Academics","Fees","Requirements","Marks","Attendance","Reports","Announcements","Audit","Backup & Settings"]
+            nav_items=["Overview","Students","Staff & Parents","Academics","Fees","Requirements","Marks","Project Assessment","AOI Assessment","Scheme of Work","Attendance","Reports","Announcements","Audit","Backup & Settings"]
         nav_icons={
             "Overview":"home","Platform Overview":"dashboard",
             "Family Portal":"family_restroom","Schools & Billing":"school",
@@ -2549,13 +3958,15 @@ def main():
             "Staff & Parents":"groups","Academics":"menu_book",
             "Fees":"payments","Requirements":"inventory_2",
             "Marks":"edit_note","Attendance":"event_available",
+            "Project Assessment":"assignment",
+            "AOI Assessment":"integration_instructions","Scheme of Work":"table_chart",
             "Reports":"assessment","Announcements":"campaign",
             "Audit":"manage_search","Backup & Settings":"settings",
         }
         nav_groups = [
             ("Overview", ["Overview", "Platform Overview", "Family Portal"]),
             ("People", ["Students", "Staff & Parents"]),
-            ("Teaching & learning", ["Academics", "Marks", "Attendance", "Reports", "Requirements"]),
+            ("Teaching & learning", ["Academics", "Marks", "Project Assessment", "AOI Assessment", "Scheme of Work", "Attendance", "Reports", "Requirements"]),
             ("Finance", ["Fees", "Schools & Billing"]),
             ("Communication", ["Announcements"]),
             ("Administration", ["Audit", "Platform Audit", "Backup & Settings"]),
@@ -2603,6 +4014,9 @@ def main():
         elif page=="Fees": render_fees(user,school)
         elif page=="Requirements": render_requirements(user,school)
         elif page=="Marks": render_marks(user,school)
+        elif page=="Project Assessment": render_project_assessment(user,school)
+        elif page=="AOI Assessment": render_aoi_assessment(user,school)
+        elif page=="Scheme of Work": render_scheme_of_work(user,school)
         elif page=="Attendance": render_attendance(user,school)
         elif page=="Reports": render_reports(user,school)
         elif page=="Announcements": render_announcements(user,school)

@@ -49,13 +49,24 @@ Start the application:
 
 Streamlit will open a browser tab, usually at `http://localhost:8501`.
 
-## 5. Build and install a Windows test copy
+## 5. Native desktop migration (phase 1)
+
+The separate Tkinter desktop entry point is `desktop_app.py`. After installing the project dependencies, run it with:
+
+```powershell
+.\setup_desktop_windows.bat
+.\.venv\Scripts\python.exe .\desktop_app.py
+```
+
+The desktop environment uses `requirements-desktop.txt` and does not install Streamlit. Phase 1 includes existing-account sign-in, temporary-password changes, class and subject maintenance, and Platform Super Administrator school-profile editing. Other workflows are being migrated in later phases; use `run_windows.bat` for the existing full Streamlit application in the meantime. Do not treat the phase-1 desktop UI as a feature-complete replacement or distribute it as the final standalone release.
+
+## 6. Build and install a Windows test copy
 
 After running `setup_windows.bat`, run `build_windows.bat`. It builds a Windows installer at `dist\EduSphere-Setup.exe`. Copy that installer to the Windows computer where you want to test, then double-click it; it installs EduSphere for the current user, adds a Start Menu shortcut, and starts the app in a browser. The installer does not require administrator access.
 
 The installed app stores its database, uploads, and backups in `%LOCALAPPDATA%\EduSphere`, separate from the installed program. This test installer is unsigned, so Windows may show a SmartScreen warning. It requires Windows x64; build it on Windows with the project's supported Python version.
 
-## 6. First-time setup
+## 7. First-time setup
 
 1. On the sign-in screen, create the **Platform Super Administrator** account. Choose a strong password and keep it private.
 2. Open **Register a school** and enter the institution details, including its registration number, P.O. Box and UNEB centre number. Upload its badge/logo if available.
@@ -68,7 +79,7 @@ The installed app stores its database, uploads, and backups in `%LOCALAPPDATA%\E
 
 The first-time platform administrator is created inside the app. There is no hardcoded production password.
 
-## 7. Roles included
+## 8. Roles included
 
 - Platform Super Administrator
 - Headteacher
@@ -81,7 +92,7 @@ The first-time platform administrator is created inside the app. There is no har
 
 The Super Administrator manages the platform. The Headteacher manages one school. The Headteacher and Bursar are the only school staff roles with finance access; Teachers, Class Teachers, the Deputy Headteacher and Director of Studies do not see school finance totals. Parents can still see the fee account for their linked children. The Bursar dashboard and navigation focus on payment collection and balances rather than academic reporting. The Deputy Headteacher and Director of Studies can collect school requirements. School records are tagged by `school_id`; parent-child access is linked through `parent_students`.
 
-## 8. Key workflows
+## 9. Key workflows
 
 ### Student imports and account maintenance
 School administrators and class staff can import a CSV with **Surname** in column 1 and **Given Names** in column 2, after selecting the destination class in the import panel. Imported records are saved immediately with generated admission numbers. Bulk edits and individual profile edits first require a class and then a stream belonging to that class; only matching records are displayed. A Headteacher can permanently delete a student; deletion also removes that student's marks, class teacher comments, fee transactions, attendance, parent links, requirement receipts and passport photo.
@@ -91,7 +102,7 @@ Attach or replace each learner's JPEG/PNG passport photo from **Students → Edi
 The Platform Super Administrator can edit registered-school details and replace its badge under **Schools & Billing**. The Headteacher can update staff or parent accounts and reset their passwords under **Staff & Parents**. A reset password must be changed the next time that user signs in.
 
 ### Uganda curriculum subject planning
-**Academics → Subjects & teachers** includes a stage-based subject planning reference for primary, lower secondary and upper secondary. **Academics → Student subjects** lets school academic leaders assign each active student the class subjects they take, including lower-secondary compulsory/elective groupings and upper-secondary principal, General Paper and subsidiary groupings. Marks entry and reports use those assignments; existing students without explicit assignments retain the legacy behavior until configured. Changing a student's class clears their previous subject selections. Verify current subject and assessment requirements with NCDC/UNEB before use.
+**Academics → Classes & streams** lets school academic leaders add, edit and delete classes. A class with streams, students or other linked records cannot be deleted. **Academics → Subjects & teachers** includes a stage-based subject planning reference for primary, lower secondary and upper secondary; school academic leaders can edit subjects or permanently delete them after confirming that all linked assignments, marks, marksheets, correction requests, student subject selections and class-teacher comments will be removed. **Academics → Student subjects** lets school academic leaders assign each active student the class subjects they take, including lower-secondary compulsory/elective groupings and upper-secondary principal, General Paper and subsidiary groupings. Marks entry and reports use those assignments; existing students without explicit assignments retain the legacy behavior until configured. Changing a student's class clears their previous subject selections. Verify current subject and assessment requirements with NCDC/UNEB before use.
 
 ### Student requirements
 Create classes and term settings first. In **Student requirements**, the Headteacher, Deputy Headteacher and Director of Studies can define and collect class-specific items such as brooms, toilet paper, ruled paper rims and duplicating paper rims. When recording a receipt, select the academic year, term, class and stream; the stream filters the student list. A Headteacher can edit or permanently delete saved requirements. Deleting a requirement also removes its receipt records. The parent portal displays each child's status.
@@ -102,7 +113,12 @@ The Headteacher defines fee items for a class, term and student category, then i
 ### Marks
 The Headteacher/DOS configures BOT, Midterm and EOT weights. The weights must total 100%. Teachers and Class Teachers can save draft mark sheets and submit them. Submitted and confirmed sheets remain read-only for teachers; Headteacher, Deputy Headteacher and DOS can edit them, and a confirmed sheet remains confirmed after a leadership change. Class Teachers can review confirmed assessment scores for their assigned class/subject and save individual performance comments. Those comments appear on the learner's report card. Teacher dashboards show assigned-subject performance, draft sheets, submitted sheets awaiting review and staff notices, without school finance figures. Marks show an automatic grade and descriptor based on the class level: PLE D1–F9 for Primary 4–7, UCE achievement levels A–E for Lower Secondary, and UACE individual-paper D1–F9 for Upper Secondary. Headteachers, Deputy Headteachers and Directors of Studies can edit each school's grade thresholds and descriptors under **Academics → Grading scales**. Other class levels use the configurable General A–E scale. The current marksheet model does not capture UACE paper pairs, so it does not calculate final UACE subject grades or university points.
 
-Successful record additions, edits, deletions and academic/finance actions display a persistent **“Changes have been saved.”** confirmation after the page refreshes.
+### Project assessment, AOI, schemes and attendance
+Project assessment and AOI provide class marksheets with one student per row and score columns labelled with their sub-competency or AOI and maximum. Teachers enter scores, review the class entries and confirm before saving; the server also rejects scores outside the configured maximum. Project score entries appear as notifications on school leadership dashboards and in Project Assessment. AOI entry is limited to subjects assigned to the teacher for the selected class.
+
+The six bundled Senior 1–6 curriculum workbooks are loaded into the curriculum database at startup. Teachers can generate a scheme from the curriculum topics, edit the preview, save a draft or submit it for approval, and export the edited scheme to PDF. Attendance shows the class register when the assigned teacher and subject are selected; tick **Present** for each learner and leave it unchecked for absent, then save the register.
+
+Successful record additions, edits, deletions and academic/finance actions display **“Changes have been saved.”** next to the relevant action. Academic, fee, report and family-portal tabs retain the selected tab after a save instead of returning to the first tab.
 
 A midterm progress report uses confirmed Midterm scores and can be generated without BOT or EOT marks. Individual reports and class-wide bulk PDFs are available; bulk reports contain a separate portrait page for every selected student. Reports and receipts include the school badge and profile details. Lower-secondary reports show EOT achievement and an average-score class position; verify school ranking rules before using it as an official position. Upper-secondary reports show individual-paper grades. UACE points are not calculated because the marksheet does not capture paper pairs. An end-of-term final mark for non-secondary reports is calculated only when all weighted components are available; missing marks are not silently converted to zero.
 
@@ -112,7 +128,7 @@ Create a Parent account under People & access, then link it to the child. Parent
 ### Platform billing
 The Super Administrator can create subscription plans, assign subscriptions to schools, activate/suspend a school and record platform subscription payments. Platform billing is separate from each school's parental fee collection.
 
-## 9. Database
+## 10. Database
 
 - Default database: `school.db` in the project root.
 - ORM: SQLAlchemy 2.x.
@@ -138,7 +154,7 @@ Do not use the default SQLite database for a deployed school system. The app che
 
 The SQLite backup button only supports SQLite databases. For PostgreSQL, use the database provider's backup and restore features. Uploaded logos, student photos, and generated local backups also use the app filesystem; use durable object storage before relying on them in a hosted deployment.
 
-## 10. Run automated tests
+## 11. Run automated tests
 
 ```powershell
 python -m pytest -q
@@ -146,11 +162,11 @@ python -m pytest -q
 
 The included tests cover password hashing, grading frameworks and custom scales, teacher mark-sheet locking with academic-leader overrides, school-profile authorization and upgrades, student subject assignments, assigned Class Teacher comments, fee balance arithmetic, fee/requirement maintenance, student bulk updates and permanent deletion, CSV imports, student photos and multi-page report PDFs.
 
-## 11. Backups
+## 12. Backups
 
 The app uses SQLite's online backup API for a consistent database snapshot. The helper is in `school_app/backup.py`. Backups are stored under `backups/`. For now, copy important backups to a separate secure drive. Test restoration on a separate copy before relying on a backup.
 
-## 12. Important limitations before production use
+## 13. Important limitations before production use
 
 - The current build is a local prototype. Streamlit's built-in session handling and SQLite are not a substitute for a production identity and deployment architecture.
 - User roles are currently single-role accounts. Multi-role staff accounts, granular permission policies and a separate homeroom-class assignment model need a further implementation pass.
